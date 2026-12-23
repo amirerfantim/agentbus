@@ -654,11 +654,7 @@ func (s *Store) appendIn(x execer, e event.Event) (out event.Event, stored bool,
 	}
 	// Every event reaches the record through here, so no credential does
 	// (event.Event.Clean). The event handed back is the one stored.
-	e, err = e.Clean()
-	if err != nil {
-		return e, false, fmt.Errorf("%w: encode %s: %w", ErrNeverStored, e.Kind, err)
-	}
-	data, err := json.Marshal(e)
+	e, data, err := e.CleanJSON()
 	if err != nil {
 		return e, false, fmt.Errorf("%w: encode %s: %w", ErrNeverStored, e.Kind, err)
 	}

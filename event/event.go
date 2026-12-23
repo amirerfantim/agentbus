@@ -7,6 +7,7 @@ package event
 import (
 	"encoding/json"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -72,6 +73,9 @@ const (
 	ToolRefused Kind = "tool.refused"
 	// WallRefused: a turn's wall refused a write (macOS only for now).
 	WallRefused Kind = "wall.refused"
+	// RecordLeftOut: an event of a turn too big for control's record took
+	// its place there (LeftOut names it).
+	RecordLeftOut Kind = "record.left_out"
 
 	// ApprovalRequested: a call of a run's turn is held for a person (or, where
 	// it cannot be held, refused) because an ask entry or no rule matched it.
@@ -422,6 +426,7 @@ var Kinds = []KindInfo{
 	{KeyRevoked, "An API key was revoked (DELETE /api/v0/keys/{id}, or a sign-in past the cockpit's ten): key_id and key_name name it, and by who revoked it. It works no more. No session.", []string{"key_id", "key_name"}},
 	{TurnChanged, "What the turn changed in its session's copy, from its start to its end. Stored by control once it accepts the turn's end, at most once per turn: changes holds the changed files (path, change, size, sha256 at the end, sha256_before at the start) and, for small text files, each one's unified diff (at most 1 MiB for the whole turn; diffs_cut says some were left out) and content. A binary file has its path, size and hashes only. The file list can be cut: truncated says it is not complete, because files were left out (past 1,000, or when the whole was too large to send; count still counts them) or because the copy held more files than a checkpoint keeps (then count misses some too). GET /api/v0/turns/{id}/changes lists it, and /diff summarises it. Absent for a turn that ran in no folder; for a turn in a direct workspace (sandbox false), whose changes went straight into the person's folder and AgentBus keeps no record of them; and for turns from before 0.5, whose changes are in their job. A direct turn from before 0.6.5 may still have one. From 0.6.6 changeset and checkpoint name what an apply up to the turn writes; changes is absent when the turn's end sent no file list.", []string{"session", "turn"}},
 	{TurnApplied, "An apply of the session's turns to the person's folder ended (POST /api/v0/turns/{id}/apply): turn is the turn asked for, and applied holds every turn whose changes it carried, who asked (by: the person or an agent, never a token), the result (applied, refused or failed), the files written or removed, and on a refusal the files that refused it, each with why. Stored once per apply. Pre-workspace records only; the workspace reader reads it as an apply of the turn's workspace. Show a refusal as a warning.", []string{"session", "turn", "applied"}},
+	{RecordLeftOut, "An event of the turn is not in the record because of its size: text says so in fixed words, \"An event of this turn is not in the record: it is N bytes, and an event may be at most 64 MiB.\", and left_out names the event (its id), its kind and its bytes, never any of its content. It takes the left-out event's place in the turn's order. Its id is the left-out event's id with .left_out added, so it is stored once. Every event of up to 64 MiB reaches the record whole, in parts when it is too big for one batch. Show it as a warning.", []string{"left_out"}},
 	{WallRefused, "A Copy or Sandbox turn's wall refused a write of one of its processes, read from srt's log of the kernel's denies once the turn's command ended, before its run.ended: refused holds the path, the operation (file-write-create, file-write-data, file-write-unlink and the like) and the process's name, and text says why in fixed words (a write under the shared /tmp or the system's temp folder names $TMPDIR, the turn's own temp folder). When the wall could not read the log whole, the last event says so (refused.incomplete), and a turn with none read gets one event with only that. Each distinct refusal once, and paths that differ only in a random part of a name once, with a count. A write an agent CLI's harness lists as refused on purpose is marked expected, one event per listed path with a count, and is not counted; of the rest at most 20 per turn, and the last event's more says how many refused writes were past them. Recorded on macOS only: Linux records none yet. Show it as a warning.", []string{"refused"}},
 	{WorkspaceCreated, "A workspace was created, before any turn of it ran: workspace is its id, folder_ref (and folder on a local agentbus up) the folder it runs in, machine the connector that owns the folder, and sandbox whether it works in a copy behind a wall (true) or in the person's real folder (false; always present); mode names its mode: direct, copy, or sandbox (a copy whose turns run under the permission rules); one stored before 0.6.14 names sandbox only. It is the single source of the workspace's folder, machine and mode. Stored once per workspace, keyed on the event id wc_<workspace>.", []string{"workspace", "sandbox"}},
 	{WorkspaceApplied, "An apply of a workspace's changes to the person's folder ended (POST /api/v0/workspaces/{id}/apply): workspace and session name it, turn is the turn applied up to, and applied holds every turn whose changes it carried, the from and to changesets, who asked (by: the person or an agent, never a token), the result (applied, refused or failed), the files written or removed, and on a refusal the files that refused it, each with why. Stored once per apply. Show a refusal as a warning.", []string{"workspace", "applied"}},
@@ -661,6 +666,8 @@ type Event struct {
 	Integration      string `json:"integration,omitempty" doc:"On integration.added, integration.removed, integration.requested and integration.completed: the integration's name, such as github."`
 	IntegrationKind  string `json:"integration_kind,omitempty" doc:"On integration.requested and integration.completed: what the call does, as the integration's package labels it: tool:read, tool:send or tool:delete. A tool the package does not label is tool:delete."`
 	IntegrationBytes int64  `json:"integration_bytes,omitempty" doc:"On integration.completed: the bytes of the answer the turn got. Never the answer itself."`
+	// LeftOut, on record.left_out: the event of the turn it stands for.
+	LeftOut *LeftOut `json:"left_out,omitempty" doc:"On record.left_out: the event of the turn that is not in the record because of its size."`
 	// ModelSource, on turn.started: why the turn runs its model, bound by
 	// control from the turn's job (queue.ModelSourceOf).
 	ModelSource string `json:"model_source,omitempty" doc:"On turn.started: why the turn runs the model it does. request: the turn named it. agent: the saved agent's model. session: a retry keeps the model of the turn it continues. harness: none was named, so the harness's default ran, and model is absent. Absent before 0.6.16."`
@@ -1399,4 +1406,23 @@ type On struct {
 	Subject string `json:"subject,omitempty" doc:"The one turn or command it waits for. Absent for an on over a session."`
 	Report  string `json:"report,omitempty" doc:"When an on over a session delivers: done (once the session has nothing in flight) or every (each turn)."`
 	Reason  string `json:"reason,omitempty" doc:"On on.removed: why it ended, fired or withdrawn."`
+}
+
+// LeftOut names an event of a turn that is not in the record because of its
+// size (record.left_out): never any of its content.
+type LeftOut struct {
+	Event string `json:"event" doc:"The left-out event's id."`
+	Kind  Kind   `json:"kind" doc:"The left-out event's kind."`
+	Bytes int64  `json:"bytes" doc:"The left-out event's size, in bytes."`
+}
+
+// MaxEventBytes is the largest event control's record takes from a runner:
+// the largest piece a record batch's parts join (jobs.MaxParts parts of
+// jobs.PartSize). A bigger one is told by a record.left_out in its place.
+const MaxEventBytes = 64 << 20
+
+// LeftOutText is the fixed words of a record.left_out for an event of n
+// bytes.
+func LeftOutText(n int64) string {
+	return "An event of this turn is not in the record: it is " + strconv.FormatInt(n, 10) + " bytes, and an event may be at most 64 MiB."
 }

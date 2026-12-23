@@ -267,10 +267,17 @@ func (at *attempt) setOwe(x string, o owe) {
 }
 
 // sendBodies sends the owed bodies the store holds now, in batches of no
-// events, and says whether control took them all (as forward does). It stops
-// when a pass sends nothing more.
+// events, and says whether control took them all (as forward does). It goes
+// on while each batch moves something on control (sent.moved): a backlog of
+// many parts, a batch each behind a proxy's small limit, goes whole in one
+// pass. A batch that moves nothing ends the pass: what is owed then goes on
+// the outbox's next pass. (Fable 2026-12-23: a pass stopped after 100
+// batches, 25 MB at one part a batch, and a flush read it as failed.)
 func (at *attempt) sendBodies(ctx context.Context, session string, final bool) (took, answered bool) {
-	for range 100 {
+	for {
+		if !final && ctx.Err() != nil {
+			return false, false
+		}
 		if len(at.sent.owed) == 0 {
 			return true, true
 		}
@@ -281,6 +288,7 @@ func (at *attempt) sendBodies(ctx context.Context, session string, final bool) (
 			at.r.saveOutbox(at, session, at.sent.after)
 			return true, true
 		}
+		was := at.sent.moved()
 		var ack jobs.RecordAck
 		took, answered, fived, tooBig := at.send(ctx, b, &ack, final)
 		if tooBig {
@@ -307,10 +315,23 @@ func (at *attempt) sendBodies(ctx context.Context, session string, final bool) (
 		at.fives = 0
 		at.mu.Unlock()
 		at.r.saveOutbox(at, session, at.sent.after)
+		if at.sent.moved() == was {
+			// Bodies still owed and nothing moved: not taken yet, so the
+			// outbox keeps the attempt for its next pass (CodeRabbit).
+			return len(at.sent.owed) == 0, true
+		}
 	}
-	// Bodies still owed after this pass: not taken yet, so the outbox
-	// keeps the attempt for its next pass (CodeRabbit).
-	return len(at.sent.owed) == 0, true
+}
+
+// moved is where the bodies being sent stand: the calls still owed, the
+// pieces held or refused, and each piece's next part. A batch control took
+// that leaves it the same moved nothing (sendBodies).
+func (s *sent) moved() [4]int {
+	next := 0
+	for _, n := range s.next {
+		next += n
+	}
+	return [4]int{len(s.owed), len(s.held), len(s.refused), next}
 }
 
 // owedList is the calls still owed, for the outbox entry.

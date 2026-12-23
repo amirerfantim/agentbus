@@ -27,7 +27,8 @@ import (
 // control did not send (a proxy's, while control restarts) is no answer
 // (jobs.FromControl).
 func blobClient(server, token string) blobs.Client {
-	return blobs.Client{URL: server, Token: token, HTTP: &http.Client{Transport: http.DefaultTransport}, Answered: jobs.FromControl}
+	return blobs.Client{URL: server, Token: token, HTTP: &http.Client{Transport: http.DefaultTransport}, Answered: jobs.FromControl,
+		Limit: &blobs.Limit{}}
 }
 
 // cacheDir is a runner's own blob store, in its data

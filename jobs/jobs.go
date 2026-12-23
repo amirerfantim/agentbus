@@ -237,8 +237,14 @@ const (
 // login its turn runs on (home_login). A runner sends logins only to a
 // control whose answers name 18 or more, so a runner of 18 under a control
 // of 17 is not refused for the key; control still takes runners of 13 to
-// 17, which send none.
-const ProtocolVersion = 18
+// 17, which send none. 19: a record batch may carry one event too big for a
+// batch in parts (RecordBatch.EventPiece, EventParts), of any turn, and a
+// runner may send record.left_out for an event bigger than MaxEventBytes. A
+// runner of 19 never works under a control of 18: control refuses a runner
+// protocol newer than its own at the take (speaks), and a runner refuses a
+// control older than itself (runner's refuseControl). So a runner sends them
+// to every control it works under, with no check of control's protocol.
+const ProtocolVersion = 19
 
 // MinProtocol is the oldest runner protocol control takes. A runner of
 // MinProtocol to ProtocolVersion speaks the same routes and fields; only
@@ -311,6 +317,7 @@ type Server struct {
 	prices *cost.Table
 	fin    *finisher   // control's one ender of jobs, with a record (finisher.go)
 	parts  partUploads // pieces being joined from a runner's parts (parts.go)
+	joins  eventJoins  // events being joined from a runner's parts (eventjoin.go)
 	// storing, when set, runs in the record route after its attempt check
 	// and before it stores the batch: a test's hook, to lose the turn in
 	// between.

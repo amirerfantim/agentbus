@@ -75,14 +75,17 @@ func TestRecordBatchesHalveUnderAProxysLimit(t *testing.T) {
 	}
 }
 
-// One event too big for the proxy on its own is not sent for ever in a
-// loop, and not given up: the forward ends without control's answer, the
-// event stays in the runner's store and its attempt in the outbox.
-func TestAnEventTooBigForTheProxyAloneStays(t *testing.T) {
-	control := &fakeControl{events: map[string]bool{}}
+// An event whose one part is too big for the proxy (a limit under one part
+// of jobs.PartSize, in base64) is not sent for ever in a loop, and not given
+// up: the forward ends without control's answer, the event stays in the
+// runner's store and its attempt in the outbox. A part is the smallest
+// thing a record batch holds; every event bigger than the proxy's limit and
+// at least one part goes in parts (TestAnEventTooBigForTheProxyGoesInParts).
+func TestAPartTooBigForTheProxyStays(t *testing.T) {
+	control := newPieceControl()
 	proxy := &bodyLimit{limit: 64 << 10, next: control}
 	r, at := endWorld(t, proxy)
-	recordOf(t, r, "big", strings.Repeat("x", 100<<10))
+	recordOf(t, r, "big", strings.Repeat("x", 300<<10))
 	took, answered := at.forward(context.Background(), "s1", false)
 	if took || answered {
 		t.Fatalf("the forward said took=%v answered=%v, want neither", took, answered)
@@ -179,5 +182,122 @@ func TestSmallFinishLeavesTheWholeOne(t *testing.T) {
 	}
 	if len(s.Result) > smallFinishBody {
 		t.Fatalf("the small finish's result is %d bytes", len(s.Result))
+	}
+}
+
+// bigChangesFinish is a finished turn's end whose changes' diffs, 1.2 MB in
+// all, make a whole finish over 512 KiB.
+func bigChangesFinish() queue.Finish {
+	c := workspace.Changes{Kind: workspace.KindSnapshot, Files: []workspace.Change{}}
+	for i := range 40 {
+		d := strings.Repeat("+a line of the file\n", 1500)
+		c.Files = append(c.Files, workspace.Change{Path: "f" + strconv.Itoa(i) + ".txt", Change: "added", Diff: &d})
+	}
+	c.Count = len(c.Files)
+	return queue.Finish{Status: queue.Finished, Session: "s1", Result: mustJSON(queue.Result{State: "finished", Changes: &c})}
+}
+
+// oneFinish is control as it keeps an attempt's finish: the first it takes
+// stays, the same one again is taken again, and another is refused with a
+// conflict (queue.ErrFinishConflict, 409). lose, while it says so, takes a
+// finish and loses the answer to it on the way back.
+type oneFinish struct {
+	mu       sync.Mutex
+	kept     []byte
+	conflict int
+	lose     func(body []byte) bool
+	record   *fakeControl
+}
+
+func (c *oneFinish) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !strings.HasSuffix(r.URL.Path, "/finish") {
+		(&finishTaker{record: c.record}).ServeHTTP(w, r)
+		return
+	}
+	b, _ := io.ReadAll(r.Body)
+	c.mu.Lock()
+	if c.kept == nil {
+		c.kept = b
+	}
+	same := string(b) == string(c.kept)
+	if !same {
+		c.conflict++
+	}
+	lose := c.lose != nil && c.lose(b)
+	c.mu.Unlock()
+	if lose {
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				conn.Close()
+			}
+		}
+		return
+	}
+	markControl(w)
+	if !same {
+		w.WriteHeader(http.StatusConflict)
+		w.Write([]byte(`{"error":"this attempt already finished with another result"}`))
+		return
+	}
+	json.NewEncoder(w).Encode(queue.Job{})
+}
+
+// A small finish sent after a whole one that arrived, its answer lost on the
+// way back every time: control refuses the small one (409), the whole one
+// stands, and the runner takes the refusal as control's answer.
+func TestASmallFinishAfterAWholeOneThatArrived(t *testing.T) {
+	whole := bigChangesFinish()
+	control := &oneFinish{record: &fakeControl{events: map[string]bool{}},
+		lose: func(b []byte) bool { return len(b) > smallFinishBody }}
+	r, at := endWorld(t, control)
+	r.lease = 30 * time.Second
+	at.finish(context.Background(), whole)
+	control.mu.Lock()
+	defer control.mu.Unlock()
+	var kept jobs.FinishCall
+	if err := json.Unmarshal(control.kept, &kept); err != nil {
+		t.Fatal(err)
+	}
+	if res, _ := queue.ReadResult(kept.Result); res.Changes == nil || res.Changes.DiffsCut || res.Changes.Files[0].Diff == nil {
+		t.Fatalf("the finish control keeps is not the whole one: %+v", res.Changes)
+	}
+	if control.conflict != 1 {
+		t.Fatalf("control refused %d other finishes, want the small one", control.conflict)
+	}
+	if _, err := os.Stat(r.keptPath("att_1")); err == nil {
+		t.Fatal("the end is still kept after control answered its finish")
+	}
+}
+
+// A whole finish that does not get through for the attempt's lease (a
+// proxy's 502, never control's) while control answers the runner's other
+// calls ends unreached, and the small one follows and is taken.
+func TestAWholeFinishUnreachedThenTheSmallOne(t *testing.T) {
+	control := &finishTaker{record: &fakeControl{events: map[string]bool{}}}
+	var refused atomic.Int32
+	proxy := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/finish") && r.ContentLength > smallFinishBody {
+			refused.Add(1)
+			io.Copy(io.Discard, r.Body)
+			http.Error(w, "502 Bad Gateway", http.StatusBadGateway)
+			return
+		}
+		control.ServeHTTP(w, r)
+	})
+	r, at := endWorld(t, proxy)
+	r.lease = 30 * time.Second
+	at.finish(context.Background(), bigChangesFinish())
+	if n := refused.Load(); n != triesInALease {
+		t.Fatalf("the whole finish was tried %d times, want %d", n, triesInALease)
+	}
+	control.mu.Lock()
+	defer control.mu.Unlock()
+	if len(control.bodies) != 1 {
+		t.Fatalf("control took %d finishes, want the small one", len(control.bodies))
+	}
+	var got jobs.FinishCall
+	_ = json.Unmarshal(control.bodies[0], &got)
+	if res, _ := queue.ReadResult(got.Result); res.Changes == nil || !res.Changes.DiffsCut || res.Changes.Count != 40 {
+		t.Fatalf("the finish control took: %+v", res.Changes)
 	}
 }

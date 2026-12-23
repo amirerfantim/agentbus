@@ -30,6 +30,10 @@ const (
 	PartsMaxAge        = 2 * time.Hour
 )
 
+// partsNow is when a part arrives, for a join's age (PartsMaxAge): the one
+// clock read of the joins, a body's pieces and an event's alike.
+func partsNow() time.Time { return time.Now() }
+
 type uploadKey struct{ attempt, hash string }
 
 type upload struct {
@@ -54,7 +58,7 @@ type partUploads struct {
 // joined in Next, with the part it needs next.
 func (s *Server) joinParts(attempt string, ps []RecordPart, ack *RecordAck) error {
 	u := &s.parts
-	now := time.Now()
+	now := partsNow()
 	for _, p := range ps {
 		k := uploadKey{attempt, p.Hash}
 		u.mu.Lock()

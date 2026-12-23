@@ -254,6 +254,13 @@ type ownWorld struct {
 
 func newOwnWorld(t *testing.T, own bool) *ownWorld {
 	t.Helper()
+	return newOwnWorldWith(t, own, nil)
+}
+
+// newOwnWorldWith is newOwnWorld with control's record as wrap makes it of
+// the store (nil: the store itself).
+func newOwnWorldWith(t *testing.T, own bool, wrap func(*store.Store) Recorder) *ownWorld {
+	t.Helper()
 	q, err := queue.Open(filepath.Join(t.TempDir(), "jobs.db"), nil, "own_0123456789abcdef")
 	if err != nil {
 		t.Fatal(err)
@@ -262,7 +269,11 @@ func newOwnWorld(t *testing.T, own bool) *ownWorld {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := New(Config{Queue: q, TurnKeys: TurnKeysOf(mainTok), EnrollToken: enrollTok, MaxWait: 200 * time.Millisecond, Record: st})
+	var rec Recorder = st
+	if wrap != nil {
+		rec = wrap(st)
+	}
+	s, err := New(Config{Queue: q, TurnKeys: TurnKeysOf(mainTok), EnrollToken: enrollTok, MaxWait: 200 * time.Millisecond, Record: rec})
 	if err != nil {
 		t.Fatal(err)
 	}

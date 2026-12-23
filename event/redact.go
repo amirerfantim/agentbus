@@ -111,17 +111,28 @@ var OwnKeys = map[string]bool{
 // hidden in every other string but AgentBus's own fields (RecordJSON). Every
 // sink that writes events calls it: the store and JSONLines.
 func (e Event) Clean() (Event, error) {
+	e, _, err := e.CleanJSON()
+	return e, err
+}
+
+// CleanJSON is Clean that answers the cleaned event's JSON too, as
+// json.Marshal writes it, so a caller that stores the event encodes it once
+// (store.appendIn: an event of 64 MiB is otherwise encoded twice).
+func (e Event) CleanJSON() (Event, []byte, error) {
 	e = e.Redacted()
 	data, err := json.Marshal(e)
 	if err != nil {
-		return e, err
+		return e, nil, err
 	}
 	if hid, changed := redact.Known.HideJSON(data, RecordJSON); changed {
 		var known Event
 		if err := json.Unmarshal(hid, &known); err != nil {
-			return e, err
+			return e, nil, err
 		}
 		e = known
+		if data, err = json.Marshal(e); err != nil {
+			return e, nil, err
+		}
 	}
-	return e, nil
+	return e, data, nil
 }

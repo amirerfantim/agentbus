@@ -43,7 +43,18 @@ type Client struct {
 	// restarts is never "no such blob", nor a refusal that ends a turn's
 	// send. Nil reads every reply as control's.
 	Answered func(http.Header) bool
+	// Limit, when set, is the pack size learned from a proxy's 413s for the
+	// runner's life (putPacks); nil learns it again on each Copy.
+	Limit *Limit
 }
+
+// ErrBodyTooLarge: a proxy in front of control, not control, refused a body
+// as too large (an unmarked 413). It is still no answer from control
+// (ErrUnreachable); a pack it refused goes again in halves (putPacks).
+var ErrBodyTooLarge = fmt.Errorf("%w: a proxy refused the body as too large", ErrUnreachable)
+
+// PackLimit is c's learned pack size (putPacks).
+func (c Client) PackLimit() *Limit { return c.Limit }
 
 func (c Client) do(ctx context.Context, method, path string, body io.Reader, size int64, ctype string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, strings.TrimSuffix(c.URL, "/")+path, body)
@@ -67,6 +78,9 @@ func (c Client) do(ctx context.Context, method, path string, body io.Reader, siz
 	}
 	if resp.StatusCode/100 != 2 && c.Answered != nil && !c.Answered(resp.Header) {
 		resp.Body.Close()
+		if resp.StatusCode == http.StatusRequestEntityTooLarge {
+			return nil, ErrBodyTooLarge
+		}
 		return nil, fmt.Errorf("%w: a reply that did not come from control", ErrUnreachable)
 	}
 	if resp.StatusCode >= 500 {

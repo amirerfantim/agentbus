@@ -259,7 +259,11 @@ type sizer interface {
 }
 
 // putPacks sends the blobs hs from src to dst: small ones PackBytes or
-// PackCount to a pack, big ones alone, PackWorkers at a time.
+// PackCount to a pack, big ones alone, PackWorkers at a time. A pack a proxy
+// refuses as too large (ErrBodyTooLarge) goes again in halves, down to one
+// blob, and the size learned (Limit, dst's own when it keeps one) makes the
+// next packs smaller, until it grows back. A blob alone that a proxy
+// refuses stays refused.
 func putPacks(ctx context.Context, src Source, sz sizer, dst interface {
 	packSink
 	Sink
@@ -268,21 +272,42 @@ func putPacks(ctx context.Context, src Source, sz sizer, dst interface {
 		h    string
 		size int64
 	}
+	lim := &Limit{}
+	if l, ok := dst.(interface{ PackLimit() *Limit }); ok && l.PackLimit() != nil {
+		lim = l.PackLimit()
+	}
+	packMax := lim.Cap(PackBytes)
 	var tasks []func(context.Context) error
 	var pack []sized
 	var bytes int64
+	var sendPack func(ctx context.Context, p []sized) error
+	sendPack = func(ctx context.Context, p []sized) error {
+		items := make([]Item, len(p))
+		var n int64
+		for i, b := range p {
+			items[i] = Item{Hash: b.h, Size: b.size, Open: func(ctx context.Context) (io.ReadCloser, error) { return src.Open(ctx, b.h) }}
+			n += b.size
+		}
+		err := dst.PutPack(ctx, items)
+		switch {
+		case err == nil:
+			lim.Went(PackBytes, n)
+			return nil
+		case errors.Is(err, ErrBodyTooLarge) && len(p) > 1:
+			lim.Refused(n)
+			if err := sendPack(ctx, p[:len(p)/2]); err != nil {
+				return err
+			}
+			return sendPack(ctx, p[len(p)/2:])
+		}
+		return err
+	}
 	flush := func() {
 		if len(pack) > 0 {
 			p := pack
 			// Each source opens with the task's own context, which ends
 			// when another pack fails.
-			tasks = append(tasks, func(ctx context.Context) error {
-				items := make([]Item, len(p))
-				for i, b := range p {
-					items[i] = Item{Hash: b.h, Size: b.size, Open: func(ctx context.Context) (io.ReadCloser, error) { return src.Open(ctx, b.h) }}
-				}
-				return dst.PutPack(ctx, items)
-			})
+			tasks = append(tasks, func(ctx context.Context) error { return sendPack(ctx, p) })
 		}
 		pack, bytes = nil, 0
 	}
@@ -291,7 +316,7 @@ func putPacks(ctx context.Context, src Source, sz sizer, dst interface {
 		if err != nil {
 			return fmt.Errorf("blobs: %s could not be read: %w", h, err)
 		}
-		if size >= PackAlone {
+		if size >= PackAlone || size > packMax {
 			tasks = append(tasks, func(ctx context.Context) error {
 				rc, err := src.Open(ctx, h)
 				if err != nil {
@@ -302,7 +327,7 @@ func putPacks(ctx context.Context, src Source, sz sizer, dst interface {
 			})
 			continue
 		}
-		if len(pack) == PackCount || bytes+size > PackBytes {
+		if len(pack) == PackCount || bytes+size > packMax {
 			flush()
 		}
 		pack = append(pack, sized{h, size})

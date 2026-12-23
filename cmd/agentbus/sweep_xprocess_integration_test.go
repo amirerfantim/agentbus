@@ -130,11 +130,18 @@ type sweepRunner struct {
 
 func (x *xproc) startSweepRunner(t *testing.T, home, folder string) *sweepRunner {
 	t.Helper()
+	return x.startSweepRunnerVia(t, x.base, home, folder)
+}
+
+// startSweepRunnerVia is startSweepRunner reaching control at server, such
+// as a proxy in front of it.
+func (x *xproc) startSweepRunnerVia(t *testing.T, server, home, folder string) *sweepRunner {
+	t.Helper()
 	env := append(ownEnv(t).Environ(), runnerFolderEnv(home),
 		"PATH="+fakeAgentDir(t)+string(os.PathListSeparator)+ownEnv(t).Getenv("PATH"),
 		"ABTEST_FAKE_AGENT=1", "ANTHROPIC_BASE_URL=", "OPENAI_BASE_URL=", "CODEX_HOME="+t.TempDir())
 	env = append(env, x.agentEnv...)
-	cmd := exec.Command(x.bin, "runner", "-server", x.base, "-name", "far", "-folder", folder, "-replay=false")
+	cmd := exec.Command(x.bin, "runner", "-server", server, "-name", "far", "-folder", folder, "-replay=false")
 	cmd.Env = env
 	// A group of its own, so kill reaches the runner itself: on Linux, not
 	// root, cmd is the parent outside the runner's namespace, and the

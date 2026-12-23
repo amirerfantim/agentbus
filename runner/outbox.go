@@ -510,7 +510,17 @@ func (r *Runner) flushSession(ctx context.Context, session string, self *attempt
 				at = r.entryAttempt(e)
 			}
 			var v verdict
+			at.mu.Lock()
+			at.tooLarge, at.noRoom = false, false
+			at.mu.Unlock()
 			took, v = r.drainOne(call, at, e.Session, false, false)
+			at.mu.Lock()
+			tooLarge, noRoom := at.tooLarge, at.noRoom
+			at.mu.Unlock()
+			self.mu.Lock()
+			// The last try's reason stands: the one the flush ended on.
+			self.flushTooLarge, self.flushNoRoom = tooLarge, noRoom && !took
+			self.mu.Unlock()
 			if v == noAnswer && !said {
 				said = true
 				r.cfg.Logf("outbox.flush_waits job=%s session=%s", self.job.ID, session)
@@ -536,6 +546,16 @@ func (r *Runner) flushSession(ctx context.Context, session string, self *attempt
 // FlushFailed is why a turn did not start when control did not take what
 // this runner held of the session's earlier turns.
 const FlushFailed = "control does not hold all of this session's earlier turns yet, and this runner could not send them, so the turn did not start; check that the runner reaches control, then send it again"
+
+// FlushNoRoom is why a turn did not start when control had no room for an
+// event of the session's earlier turns sent in parts (jobs/eventjoin.go):
+// other turns' large events held it.
+const FlushNoRoom = "control is taking other large events now and had no room for one of this session's earlier turns, so the turn did not start; send it again in a few minutes"
+
+// FlushTooLarge is why a turn did not start when a proxy before control
+// refused what this runner held of the session's earlier turns as larger
+// than its body limit, even one part alone (send).
+const FlushTooLarge = "this session's earlier turns could not be sent to control: a proxy before control refused them as larger than its body limit, so the turn did not start; raise that proxy's limit (nginx: client_max_body_size), then send it again"
 
 // liveAttempt is the attempt id this runner works on now, or nil.
 func (r *Runner) liveAttempt(attemptID string) *attempt {

@@ -198,10 +198,17 @@ func TestAStartThatDoesNotGetThroughEnds(t *testing.T) {
 	r := &Runner{cfg: Config{Queue: srv.URL, Logf: t.Logf, HTTP: srv.Client()}, token: "tok"}
 	r.clock = beating(r)
 	r.work(context.Background(), queue.Job{ID: "job_1", Kind: queue.KindTurn}, queue.Attempt{ID: "att_1", Number: 1})
-	if n := c.fails.Load(); n < recordTries {
-		t.Fatalf("the start was tried %d times, want at least %d", n, recordTries)
+	if n := c.fails.Load(); n != triesInALease {
+		t.Fatalf("the start was tried %d times, want %d: for the attempt's lease (forStart)", n, triesInALease)
 	}
 }
+
+// triesInALease is how many times a call that does not get through while
+// control answers the runner's other calls is tried for a lease of 30 s
+// (jobs.Lease): a second apart, then twice that up to FinishRetry, so the
+// waits between tries add up to 1+2+4+5+5+5+5+5 = 32 s, past the lease,
+// after eight waits; the ninth try ends it (lostCount.over).
+const triesInALease = 9
 
 // A record batch that never gets through (a proxy's 413 to its size), while
 // control answers the runner's other calls, is not sent every pass of the
@@ -371,8 +378,14 @@ func TestControlsOwnFailuresForAWhileLoseNoTurn(t *testing.T) {
 			if n := control.finishes.Load(); n != 0 {
 				t.Fatalf("control took %d finishes, want none", n)
 			}
-			if n := control.fails.Load(); n <= recordTries {
-				t.Fatalf("the call was tried %d times, want more than %d", n, recordTries)
+			// A lease of tries; the finish then goes small, for recordTries
+			// more (smallFinish), and is refused the same way.
+			want := int32(triesInALease)
+			if suffix == "/finish" {
+				want += recordTries
+			}
+			if n := control.fails.Load(); n != want {
+				t.Fatalf("the call was tried %d times, want %d", n, want)
 			}
 		})
 	}
