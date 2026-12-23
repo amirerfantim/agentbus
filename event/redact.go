@@ -117,7 +117,7 @@ func (e Event) Clean() (Event, error) {
 
 // CleanJSON is Clean that answers the cleaned event's JSON too, as
 // json.Marshal writes it, so a caller that stores the event encodes it once
-// (store.appendIn: an event of 64 MiB is otherwise encoded twice).
+// (store.appendIn: an event of 16 MiB is otherwise encoded twice).
 func (e Event) CleanJSON() (Event, []byte, error) {
 	e = e.Redacted()
 	data, err := json.Marshal(e)

@@ -9,7 +9,7 @@ package jobs
 // or a few, keep the others out for good:
 //
 //   - All event joins together hold at most EventsMaxBytes, and one attempt
-//     joins one event at a time, of at most MaxParts parts (64 MiB). A new
+//     joins one event at a time, of at most event.MaxEventBytes. A new
 //     event of the attempt lets its earlier join go: a runner sends one at a
 //     time, in order.
 //   - A join holds its room only while it moves: one that gets no part for
@@ -22,7 +22,7 @@ package jobs
 //     waitKeep; no later attempt starts a join before it.
 //
 // So an attempt that waits gets its room once the joins ahead of it end,
-// each by its last part (at most 256) or by eventIdle with none, and the
+// each by its last part or by eventIdle with none, and the
 // waiters ahead of it are served: a wait that has a bound, never one another
 // attempt can make last.
 //
@@ -50,8 +50,8 @@ import (
 
 const (
 	// EventsMaxBytes bounds the bytes of events being joined, all attempts
-	// together: two of the largest at once.
-	EventsMaxBytes = 128 << 20
+	// together: four of the largest at once.
+	EventsMaxBytes = 4 * event.MaxEventBytes
 	// eventIdle is how long a join keeps its room with no part.
 	eventIdle = time.Minute
 	// waitKeep is how long an attempt refused for room keeps its place in
@@ -62,10 +62,6 @@ const (
 // errPieceNotJoined: an event's parts joined into bytes that are not JSON or
 // do not hash to the piece's hash.
 var errPieceNotJoined = errors.New("jobs: an event's parts did not join into JSON matching its hash")
-
-// errJoinBusy: another request of the attempt decodes or stores its event
-// now (a retry that overtook a slow one).
-var errJoinBusy = errors.New("jobs: the event is being stored by another request")
 
 type eventJoins struct {
 	mu   sync.Mutex
@@ -96,7 +92,11 @@ type waiter struct {
 // joinStep is what a request's parts did: whole, the join to decode and
 // store (decode, done); stored, the event stored already; else the part
 // control needs next, and noRoom when the event could not start for want of
-// room.
+// room. While another request of the attempt decodes or stores its event (a
+// runner's call ran out while the store was busy, and it sent the last parts
+// again), next is the first of the parts sent: none is taken now, as when
+// there is no room. It is no failure: a runner lets a turn's record go after
+// a few of those.
 type joinStep struct {
 	whole  *eventJoin
 	stored bool
@@ -105,7 +105,7 @@ type joinStep struct {
 }
 
 // add takes ps, parts of the event of attempt whose JSON hashes to hash.
-func (j *eventJoins) add(attempt, hash string, ps []RecordPart, now time.Time) (joinStep, error) {
+func (j *eventJoins) add(attempt, hash string, ps []RecordPart, now time.Time) joinStep {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.sweep(now)
@@ -114,7 +114,7 @@ func (j *eventJoins) add(attempt, hash string, ps []RecordPart, now time.Time) (
 	}
 	cur := j.m[attempt]
 	if cur != nil && cur.busy {
-		return joinStep{}, errJoinBusy
+		return joinStep{next: firstOf(ps)}
 	}
 	if cur != nil && cur.hash != hash {
 		j.release(cur)
@@ -122,15 +122,15 @@ func (j *eventJoins) add(attempt, hash string, ps []RecordPart, now time.Time) (
 	}
 	if cur != nil && cur.stored {
 		cur.at = now
-		return joinStep{stored: true}, nil
+		return joinStep{stored: true}
 	}
 	if cur == nil {
 		if len(ps) == 0 || ps[0].Index != 0 {
-			return joinStep{next: 0}, nil
+			return joinStep{next: 0}
 		}
 		room := ps[0].Count * PartSize
 		if !j.admit(attempt, room, now) {
-			return joinStep{next: 0, noRoom: true}, nil
+			return joinStep{next: 0, noRoom: true}
 		}
 		cur = &eventJoin{hash: hash, count: ps[0].Count, room: room, buf: make([]byte, 0, room), at: now, attempt: attempt}
 		j.m[attempt] = cur
@@ -146,11 +146,18 @@ func (j *eventJoins) add(attempt, hash string, ps []RecordPart, now time.Time) (
 			cur.at = now
 		}
 		if cur.next < cur.count {
-			return joinStep{next: cur.next}, nil
+			return joinStep{next: cur.next}
 		}
 	}
 	cur.busy, cur.at = true, now
-	return joinStep{whole: cur}, nil
+	return joinStep{whole: cur}
+}
+
+func firstOf(ps []RecordPart) int {
+	if len(ps) == 0 {
+		return 0
+	}
+	return ps[0].Index
 }
 
 // decode answers the whole join's event, decoding its bytes the first time

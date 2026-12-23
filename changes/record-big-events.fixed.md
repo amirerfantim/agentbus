@@ -7,7 +7,7 @@
   its record follows a little later. A turn that cannot start because a proxy
   refused its session's earlier turns as too large, or because control had no
   room for them, now says which.
-  Still left out for their size: an event over 64 MiB, which a
+  Still left out for their size: an event over 16 MiB, which a
   `record.left_out` in its place names with its kind and size; and every event
   over about 1.5 MB of a runner older than this release, as before. Behind a
   proxy whose limit is under about 350 KB, an event larger than that limit

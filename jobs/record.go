@@ -58,7 +58,7 @@ type RecordBatch struct {
 	// event: control answers the part it needs next, and holds the joined
 	// bytes in memory only, never on disk.
 	EventPiece string       `json:"event_piece,omitempty" doc:"The SHA-256 of one event's JSON that is too big for a batch, in hex. The batch holds no other event, and its event_parts are of this piece."`
-	EventParts []RecordPart `json:"event_parts,omitempty" doc:"Parts of event_piece, in order from the part control needs next. Control takes the event once its parts are whole, and answers its hash in held; the same parts after it took the event are answered held too. While control has no room for the event (other attempts' large events hold it), next names part 0 and no part is taken: send them again later. A 5xx after the last part keeps the event on control, and the same parts again store it."`
+	EventParts []RecordPart `json:"event_parts,omitempty" doc:"Parts of event_piece, in order from the part control needs next. Control takes the event once its parts are whole, and answers its hash in held; the same parts after it took the event are answered held too. While control has no room for the event (other attempts' large events hold it), next names part 0 and no part is taken: send them again later. While it still stores the event for an earlier request, next names the first part sent: the same. A 5xx after the last part keeps the event on control, and the same parts again store it."`
 }
 
 // PartSize is the size of every part of a piece but its last. Its base64
@@ -322,11 +322,7 @@ func (s *Server) record(w http.ResponseWriter, r *http.Request, rn queue.Runner)
 	// after the store took it are answered as held (the answer was lost).
 	var pieced *event.Event
 	if b.EventPiece != "" {
-		step, err := s.joins.add(a.ID, b.EventPiece, b.EventParts, partsNow())
-		if err != nil {
-			s.internal(w)
-			return
-		}
+		step := s.joins.add(a.ID, b.EventPiece, b.EventParts, partsNow())
 		if step.stored {
 			writeJSON(w, http.StatusOK, RecordAck{Held: []string{b.EventPiece}})
 			return
@@ -546,7 +542,7 @@ func validEventPiece(b RecordBatch) bool {
 		return false
 	}
 	for _, p := range b.EventParts {
-		if p.Hash != b.EventPiece {
+		if p.Hash != b.EventPiece || p.Count*PartSize > event.MaxEventBytes {
 			return false
 		}
 	}

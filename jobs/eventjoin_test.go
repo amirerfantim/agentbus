@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/staysup/agentbus/event"
 	"github.com/staysup/agentbus/store"
+	"github.com/staysup/agentbus/testwait"
 )
 
 // startParts are the first parts of an event of count parts, as add takes
@@ -24,24 +26,24 @@ func TestEventRoomFirstComeFirstServed(t *testing.T) {
 	j := &eventJoins{max: 2 * 4 * PartSize}
 	now := time.Unix(1000, 0)
 	for _, a := range []string{"a", "b"} {
-		if st, err := j.add(a, strings.Repeat("1", 64), startParts(strings.Repeat("1", 64), 4), now); err != nil || st.noRoom {
-			t.Fatalf("%s: %+v %v", a, st, err)
+		if st := j.add(a, strings.Repeat("1", 64), startParts(strings.Repeat("1", 64), 4), now); st.noRoom {
+			t.Fatalf("%s: %+v", a, st)
 		}
 	}
-	if st, _ := j.add("c", strings.Repeat("2", 64), startParts(strings.Repeat("2", 64), 4), now); !st.noRoom {
+	if st := j.add("c", strings.Repeat("2", 64), startParts(strings.Repeat("2", 64), 4), now); !st.noRoom {
 		t.Fatalf("c found room in a full pool: %+v", st)
 	}
-	if st, _ := j.add("d", strings.Repeat("3", 64), startParts(strings.Repeat("3", 64), 1), now.Add(time.Second)); !st.noRoom {
+	if st := j.add("d", strings.Repeat("3", 64), startParts(strings.Repeat("3", 64), 1), now.Add(time.Second)); !st.noRoom {
 		t.Fatalf("d found room in a full pool: %+v", st)
 	}
 	// a ends: room for c, and for d too, but c asked first.
 	j.mu.Lock()
 	j.release(j.m["a"])
 	j.mu.Unlock()
-	if st, _ := j.add("d", strings.Repeat("3", 64), startParts(strings.Repeat("3", 64), 1), now.Add(2*time.Second)); !st.noRoom {
+	if st := j.add("d", strings.Repeat("3", 64), startParts(strings.Repeat("3", 64), 1), now.Add(2*time.Second)); !st.noRoom {
 		t.Fatalf("d passed c, which asked first: %+v", st)
 	}
-	if st, _ := j.add("c", strings.Repeat("2", 64), startParts(strings.Repeat("2", 64), 4), now.Add(2*time.Second)); st.noRoom {
+	if st := j.add("c", strings.Repeat("2", 64), startParts(strings.Repeat("2", 64), 4), now.Add(2*time.Second)); st.noRoom {
 		t.Fatalf("c, first in line, found no room: %+v", st)
 	}
 }
@@ -53,15 +55,15 @@ func TestEventRoomIsNeverHeldForGood(t *testing.T) {
 	j := &eventJoins{max: 4 * PartSize}
 	now := time.Unix(1000, 0)
 	h1, h2, h3 := strings.Repeat("1", 64), strings.Repeat("2", 64), strings.Repeat("3", 64)
-	if st, _ := j.add("a", h1, startParts(h1, 4), now); st.noRoom {
+	if st := j.add("a", h1, startParts(h1, 4), now); st.noRoom {
 		t.Fatal("a found no room in an empty pool")
 	}
-	if st, _ := j.add("b", h2, startParts(h2, 4), now); !st.noRoom {
+	if st := j.add("b", h2, startParts(h2, 4), now); !st.noRoom {
 		t.Fatal("b found room in a full pool")
 	}
 	// b stops asking; a stops sending.
 	later := now.Add(eventIdle + time.Second)
-	if st, _ := j.add("c", h3, startParts(h3, 4), later); st.noRoom {
+	if st := j.add("c", h3, startParts(h3, 4), later); st.noRoom {
 		t.Fatalf("c found no room after a went idle and b stopped asking: %+v", st)
 	}
 }
@@ -106,7 +108,7 @@ func (w *ownWorld) sendAll(t *testing.T, h string, ps []RecordPart) (int, Record
 // An event whose store fails (a full disk) is kept decoded: the next try,
 // with no part from 0, stores it, and so costs one batch, not the whole
 // event again. (Fable on f094287c: the join went, the retry was answered 200
-// with next 0, and a 64 MiB event went again about 220 times.)
+// with next 0, and an event of 64 MiB went again about 220 times.)
 func TestAnEventControlCouldNotStoreIsStoredOnTheNextTry(t *testing.T) {
 	var rec *storeFails
 	w := newOwnWorldWith(t, false, func(st *store.Store) Recorder { rec = &storeFails{Store: st}; return rec })
@@ -159,5 +161,66 @@ func TestAnEventBesideAHalfSentBodyOfItsAttempt(t *testing.T) {
 	h, ps, _ := bigEventOf(w, "evt_big", 2<<20)
 	if code, ack := w.sendAll(t, h, ps); code != 200 || ack.Stored != 1 || len(ack.Held) != 1 {
 		t.Fatalf("the event beside the half-sent body: %d %+v", code, ack)
+	}
+}
+
+// A runner's call runs out while the store is busy, and it sends the last
+// parts again: it hears that none is taken now, as when there is no room,
+// never a 5xx, since a runner that hears a few of those lets the turn's
+// record go. Once the store has the event, the same parts are held.
+func TestAnEventStillBeingStoredIsNoFailure(t *testing.T) {
+	var rec *storeWaits
+	w := newOwnWorldWith(t, false, func(st *store.Store) Recorder {
+		rec = &storeWaits{Store: st, in: make(chan struct{}), out: make(chan struct{})}
+		return rec
+	})
+	h, ps, _ := bigEventOf(w, "evt_big", 3<<20)
+	last := ps[len(ps)-1:]
+	if code, ack := w.sendAll(t, h, ps[:len(ps)-1]); code != 200 || ack.Next[h] != len(ps)-1 {
+		t.Fatalf("all but the last part: %d %+v", code, ack)
+	}
+	stored := make(chan int, 1)
+	go func() {
+		code, _ := w.record(t, RecordBatch{EventPiece: h, EventParts: last})
+		stored <- code
+	}()
+	testwait.Recv2(t, "the store to be asked", rec.in)
+	for range 4 {
+		if code, ack := w.record(t, RecordBatch{EventPiece: h, EventParts: last}); code != 200 || len(ack.Held) != 0 || ack.Next[h] != len(ps)-1 {
+			t.Errorf("the last part again while the event is stored: %d %+v, want 200 and next %d", code, ack, len(ps)-1)
+		}
+	}
+	close(rec.out)
+	if code := testwait.Recv(t, "the event to be stored", stored); code != 200 {
+		t.Fatalf("the event: %d", code)
+	}
+	if code, ack := w.record(t, RecordBatch{EventPiece: h, EventParts: last}); code != 200 || len(ack.Held) != 1 {
+		t.Fatalf("the last part again once stored: %d %+v, want held", code, ack)
+	}
+}
+
+// storeWaits is control's record whose first write says it began (in) and
+// waits (out).
+type storeWaits struct {
+	*store.Store
+	once    sync.Once
+	in, out chan struct{}
+}
+
+func (s *storeWaits) AppendOnceAll(evs []event.Event) ([]bool, error) {
+	s.once.Do(func() { close(s.in); <-s.out })
+	return s.Store.AppendOnceAll(evs)
+}
+
+// An event's parts that say it is over event.MaxEventBytes are refused at the
+// first, before any room is taken for them.
+func TestAnEventOverTheLimitIsRefusedAtItsFirstPart(t *testing.T) {
+	w := newOwnWorld(t, false)
+	h := strings.Repeat("c", 64)
+	if code, _ := w.record(t, RecordBatch{EventPiece: h, EventParts: startParts(h, event.MaxEventBytes/PartSize+1)}); code != 400 {
+		t.Fatalf("a part of an event over the limit: %d, want 400", code)
+	}
+	if code, ack := w.record(t, RecordBatch{EventPiece: h, EventParts: startParts(h, event.MaxEventBytes/PartSize)}); code != 200 || ack.Next[h] != 1 {
+		t.Fatalf("a part of an event at the limit: %d %+v", code, ack)
 	}
 }

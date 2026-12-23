@@ -10,10 +10,10 @@ import (
 	"github.com/staysup/agentbus/store"
 )
 
-// The largest event the record takes is the largest piece parts join.
-func TestMaxEventBytesIsTheLargestPiece(t *testing.T) {
-	if event.MaxEventBytes != MaxParts*PartSize {
-		t.Fatalf("event.MaxEventBytes is %d, the largest piece %d", event.MaxEventBytes, MaxParts*PartSize)
+// The largest event the record takes is one that whole parts can join.
+func TestMaxEventBytesIsWholeParts(t *testing.T) {
+	if event.MaxEventBytes%PartSize != 0 || event.MaxEventBytes > MaxParts*PartSize {
+		t.Fatalf("event.MaxEventBytes is %d: not whole parts of %d, or over a piece's %d", event.MaxEventBytes, PartSize, MaxParts*PartSize)
 	}
 }
 
